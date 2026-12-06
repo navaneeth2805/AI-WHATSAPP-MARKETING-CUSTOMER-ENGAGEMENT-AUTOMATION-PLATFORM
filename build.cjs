@@ -1,0 +1,1 @@
+require('esbuild').buildSync({ entryPoints: ['app.tsx'], bundle: true, minify: true, jsx: 'automatic', outfile: 'public/app.js', define: { 'process.env.NODE_ENV': '"production"' }, nodePaths: (process.env.NODE_PATH || '').split(require('path').delimiter), legalComments: 'eof' });

@@ -1,0 +1,175 @@
+import { client } from './harness.ts';
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createHmac } from 'node:crypto';
+import { db, uid, now, M, secret, auth } from '../db.ts';
+import { lead, score, consent, eligible, deliver, escalate, inbound, tick, optout } from '../domain.ts';
+import { analyze, parseAI, receive } from '../providers.ts';
+import { change } from '../actions.ts';
+import { worker } from '../server.ts';
+const u = { name: 'Agent', role: 'Super Admin', id: uid() };
+const org = () => db(uid());
+const record = (s: any) => s.put('customers', { display_name: 'Alex', whatsapp_user_id: '919876543210', phone_identifier: '+919876543210' });
+test('signup, session, password check, CRM, role restrictions, cross-tenant writes and logout', async () => {
+    const a = client(), b = client(), creds = { name: 'Taylor', email: 'a@company.test', password: 'longer-than-ten', org: 'Acme' };
+    assert.equal((await a('/api/dashboard')).status, 401);
+    await a('/api/auth/signup', creds);
+    await b('/api/auth/signup', { ...creds, email: 'b@company.test' });
+    let r = await a('/api/actions', { action: 'save', table: 'customers', data: { display_name: 'James', phone_identifier: '+919012345678' } });
+    const id = r.json().result.id;
+    assert.equal((await b('/api/dashboard')).json().customers.length, 0);
+    assert.equal((await b('/api/actions', { table: 'customers', id, action: 'archive' })).status, 404);
+    assert.equal((await a('/api/actions', { table: 'customers', id, action: 'archive' })).json().error, undefined);
+    assert.equal((await a('/api/dashboard')).json().customers[0].archived, true);
+    await a('/api/auth/logout', {});
+    assert.equal((await a('/api/dashboard')).status, 401);
+    assert.equal((await a('/api/auth/login', { ...creds, password: 'incorrect-secret' })).status, 401);
+    assert.equal((await a('/api/auth/login', creds)).status, 200);
+    auth.prepare("UPDATE users SET role='Viewer' WHERE email=?").run(creds.email);
+    assert.equal((await a('/api/actions', { action: 'save', table: 'customers' })).status, 403);
+});
+test('all 128 combinations of deterministic scoring criteria', () => {
+    for (let n = 0; n < 128; n++) {
+        const flags = Object.fromEntries(Object.keys(M.lead_scoring.points).map((k, i) => [k, n >> i & 1]));
+        const expected = [20, 15, 15, 15, 15, 10, 10].reduce((s, v, i) => s + v * (n >> i & 1), 0);
+        assert.equal(score(flags).lead_score, expected);
+        assert.equal(score(flags).lead_category, expected < 30 ? 'LOW' : expected < 60 ? 'MEDIUM' : expected < 80 ? 'HIGH' : 'HOT');
+    }
+});
+test('marketing consent, suppression, cancellation and exact multilingual keywords', () => {
+    const s = org(), c = record(s);
+    for (const k of M.opt_out_keywords_exact_match)
+        assert(optout('  ' + k.toLowerCase().replace(' ', '   ') + ' '));
+    assert(!optout('do not stop'));
+    assert(!optout('stop!'));
+    s.put('templates', { template_name: 'promo', category: 'Marketing', status: 'APPROVED', body: 'Hello {{1}}' });
+    assert.throws(() => deliver(s, c.id, '', 'promo', false, 'try'), /consent/);
+    consent(s, c, true, 'Form', 'Checked');
+    const f = s.put('follow_ups', { customer_id: c.id, status: 'Scheduled', is_marketing: true });
+    const m = deliver(s, c.id, '', 'promo', true, 'idempotent');
+    assert.equal(m.provider_status, 'DRY_RUN_NOT_SENT');
+    assert.equal(deliver(s, c.id, '', 'promo', true, 'idempotent').id, m.id);
+    assert.throws(() => deliver(s, c.id, '', 'promo', true, 'other'), /Duplicate/);
+    inbound(s, c.whatsapp_user_id, 'Alex', ' stop   ALL ', uid());
+    assert(s.get('suppression', c.id));
+    assert.equal(s.get('follow_ups', f.id).status, 'Cancelled');
+    assert(!eligible(s, s.get('customers', c.id)));
+    consent(s, c, true, 'Form', 'Renewed after stop');
+    assert(eligible(s, s.get('customers', c.id)));
+    assert.equal(s.all('consent_log').length, 3);
+});
+test('campaign requires approval, audience snapshot, simulation and dispatch-time suppression', () => {
+    const s = org(), c = record(s);
+    const x = (action: string, id?: string, data = {}) => change(s, u, { table: 'campaigns', id, action, data });
+    const p = x('save', undefined, { campaign_name: 'December', objective: 'Retention', segment: 'All', template_name: 'offer' });
+    assert.throws(() => x('launch', p.id));
+    s.put('templates', { template_name: 'offer', category: 'Marketing', body: 'Hi {{1}}', status: 'Draft' });
+    assert.throws(() => x('approve', p.id), /approved/);
+    s.put('templates', { id: 'offer', status: 'APPROVED' });
+    assert.throws(() => x('approve', p.id), /eligible/);
+    consent(s, c, true, 'Web', 'Check');
+    const c2 = s.put('customers', { display_name: 'Bob', whatsapp_user_id: '987654321' });
+    consent(s, c2, true, 'Web', 'Check');
+    x('approve', p.id);
+    x('launch', p.id);
+    consent(s, c, false, 'Web', 'Opt out');
+    tick(s);
+    tick(s);
+    assert.equal(s.all('messages').length, 1);
+    assert.equal(s.all('messages')[0].customer_id, c2.id);
+    assert.equal(s.get('campaigns', p.id).blocked, 1);
+});
+test('signed webhook -> dedupe -> mock Claude -> knowledge -> lead -> dry run -> low-confidence escalation', async () => {
+    const a = client();
+    await a('/api/auth/signup', { name: 'R', org: 'R', email: 'flow@company.test', password: 'something-secure' });
+    const id = (await a('/api/dashboard')).json().user.org, s = db(id);
+    for (const [k, v] of Object.entries({ APP_SECRET: 'secret-app', PHONE_ID: '123', VERIFY_TOKEN: 'challenge-token', ANTHROPIC_KEY: 'private-key', CALLBACK_SECRET: 'n8n-secret' }))
+        secret(id, k, v);
+    assert(!(await a('/api/dashboard')).body.includes('private-key'));
+    const url = '/api/webhooks/whatsapp/' + id;
+    assert.equal((await a(url + '?hub.mode=subscribe&hub.verify_token=challenge-token&hub.challenge=456')).body, '456');
+    const body = { object: 'whatsapp_business_account', entry: [{ changes: [{ value: { metadata: { phone_number_id: '123' }, messages: [{ id: 'wamid.incoming', from: '919123456789', type: 'text', timestamp: Math.floor(Date.now() / 1000), text: { body: 'Pro pricing?' } }] } }] }] };
+    const sign = (x: any, k: string) => ({ 'x-hub-signature-256': 'sha256=' + createHmac('sha256', k).update(JSON.stringify(x)).digest('hex') });
+    assert.equal((await a(url, body)).status, 403);
+    for (let i = 0; i < 2; i++)
+        assert.equal((await a(url, body, sign(body, 'secret-app'))).status, 200);
+    await worker();
+    assert.equal(s.all('messages').length, 1);
+    const v = s.all('conversations')[0];
+    const kb = s.put('knowledge_base', { title: 'Pro', content: 'Monthly plan', verified_price: 299, currency: 'INR', status: 'Published' });
+    s.meta('ai', { model: 'mock', threshold: .6 });
+    const mock = (confidence: number) => async (url: string, h: any, b: any) => { assert(b.messages[0].content.includes('Monthly plan')); return { content: [{ text: JSON.stringify({ intent: 'Pricing Inquiry', language: 'en', confidence, sentiment: 'neutral', summary: 'Wants pricing', kb_id: kb.id, reply: 'Incorrect 900' }) }] }; };
+    const reply = await analyze(s, v.id, mock(.9));
+    assert.equal(reply, 'Monthly plan · INR 299');
+    assert.equal(s.all('leads')[0].lead_score, 35);
+    assert.equal(deliver(s, v.customer_id, reply, '', false, uid()).provider_status, 'DRY_RUN_NOT_SENT');
+    await analyze(s, v.id, mock(.59));
+    assert.equal(s.get('conversations', v.id).human_active, 1);
+    assert.equal(s.all('support_tickets').length, 1);
+    assert(s.all('analytics').some(r => r.event_type === 'Human review'));
+    assert.throws(() => parseAI('{}'));
+    const callback = { workflowId: M.workflows.built[0].id, executionId: 'mock-1', status: 'error' };
+    await a('/api/webhooks/n8n/' + id, callback, sign(callback, 'n8n-secret'));
+    await worker();
+    assert.equal(s.meta('executions')[0].id, 'mock-1');
+    assert.throws(() => receive(s, { ...callback, workflowId: 'unknown' }, 'n8n'));
+});
+test('appointment confirmation cannot be forged and overlapping slots are refused', () => {
+    const s = org(), c = record(s);
+    const create = () => change(s, u, { table: 'appointments', action: 'save', data: { customer_id: c.id, appointment_type: 'Demo', assigned_agent: 'T', start_time: now(), end_time: new Date(Date.now() + 3600000).toISOString(), customer_confirmed: true, status: 'Confirmed' } });
+    assert.equal(create().status, 'Calendar check needed');
+    assert.throws(create, /overlapping/);
+});
+test('free text needs an inbound window, replies stop sequences', () => {
+    const s = org(), c = record(s);
+    assert.throws(() => deliver(s, c.id, 'Hi', '', false, uid()), /24-hour/);
+    const f = s.put('follow_ups', { customer_id: c.id, status: 'Scheduled', is_marketing: false });
+    inbound(s, c.whatsapp_user_id, 'Alex', 'Yes', uid());
+    assert.equal(s.get('follow_ups', f.id).stop_reason, 'Customer replied');
+});
+test('shared sender is locked by default, requires explicit approval and never retries ambiguous results', async () => {
+    const { authorize, dispatchOne, ready } = await import('../bridge.ts');
+    const s = org(), agent = { ...u, verified: 1 };
+    auth.prepare('INSERT INTO org VALUES(?,?,?,?)').run(s.id, 'Mock', 0, now());
+    auth.prepare('INSERT INTO users VALUES(?,?,?,?,?,?,1)').run(agent.id, s.id, 'Agent', 'admin@example.test', 'unused', agent.role);
+    const c = record(s);
+    consent(s, c, true, 'Test', 'Confirmation');
+    s.put('templates', { template_name: 'launch', category: 'Marketing', status: 'APPROVED', language: 'en', body: 'Hi {{1}}' });
+    const p = change(s, agent, { action: 'save', table: 'campaigns', data: { campaign_name: 'Test', template_name: 'launch', objective: 'Demo', segment: 'All' } });
+    change(s, agent, { action: 'approve', table: 'campaigns', id: p.id });
+    assert.throws(() => authorize(s, agent, p.id, 'SEND Test'), /locked/);
+    process.env.PUBLIC_ORIGIN = 'https://example.test';
+    process.env.RELAY_LIVE_ORG = s.id;
+    for (const k of ['WHATSAPP_TOKEN', 'WABA_ID', 'PHONE_ID', 'APP_SECRET', 'VERIFY_TOKEN', 'N8N_KEY', 'BRIDGE_SIGNING_KEY'])
+        secret(s.id, k, uid());
+    secret(s.id, 'SEND_BRIDGE', M.n8n_instance + '/webhook/mock');
+    for (const k of ['n8n Cloud', 'WhatsApp Cloud API', 'Meta Developer App'])
+        s.meta('checked:' + k, now());
+    s.meta('states', { [M.workflows.built[2].id]: true });
+    s.meta('challenged', true);
+    assert(ready(s));
+    assert.throws(() => authorize(s, agent, p.id, 'bad'));
+    authorize(s, agent, p.id, 'SEND Test');
+    tick(s);
+    assert.equal(s.all('messages').length, 0);
+    let calls = 0;
+    const mock = async (url: string, headers: any, body: any) => { calls++; assert.equal(body.workflow_id, M.workflows.built[2].id); throw Error('timeout'); };
+    await dispatchOne(s, mock);
+    await dispatchOne(s, mock);
+    assert.equal(calls, 1);
+    assert.equal(s.all('messages')[0].provider_status, 'UNKNOWN_DO_NOT_RETRY');
+    assert.equal(s.get('campaigns', p.id).status, 'Paused');
+    delete process.env.RELAY_LIVE_ORG;
+    delete process.env.PUBLIC_ORIGIN;
+});
+test('campaign drafts can wait for an offer but approval cannot', () => {
+    const s = org(), c = record(s);
+    consent(s, c, true, 'Form', 'Checked');
+    s.put('templates', {template_name: 'custom', category: 'Marketing', status: 'APPROVED', body: 'Hi {{1}}, {{2}}'});
+    const data = {campaign_name: 'Offer', objective: 'Retention', segment: 'All', template_name: 'custom'};
+    const p = change(s, u, {action: 'save', table: 'campaigns', data});
+    const approve = () => change(s, u, {action: 'approve', table: 'campaigns', id: p.id});
+    assert.throws(approve, /personalized offer/);
+    change(s, u, {action: 'save', table: 'campaigns', id: p.id, data: {...data, message:'Free delivery'}});
+    assert.equal(approve().status, 'Approved');
+});

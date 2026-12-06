@@ -1,0 +1,64 @@
+{
+  "manifest_version": 1,
+  "workflow_family": "WORKFLOW_16_AI_WHATSAPP_ENGAGEMENT",
+  "title": "AI WhatsApp Marketing & Customer Engagement Automation",
+  "generated_on": "2026-11-21",
+  "note": "This is a build manifest, NOT an importable n8n workflow export. Real workflow JSON can be exported from n8n (workflow menu > Download) or re-pulled once n8n tools are available again.",
+  "n8n_instance": "https://christson77.app.n8n.cloud",
+  "n8n_project_id": "dLPA6Xebjtl5yJm2",
+  "global_defaults": {
+    "dry_run": true,
+    "dry_run_meaning": "No WhatsApp message is ever sent; outcomes are recorded as DRY_RUN_NOT_SENT",
+    "confidence_threshold": 0.6,
+    "graph_api_version": "v21.0"
+  },
+  "workflows": {
+    "built": [
+      { "name": "WF-16 | Error Handler", "id": "vw50SYdbSD2aH6hb", "purpose": "Error Trigger -> wf16_error_log (dead-letter store)" },
+      { "name": "WF-16 | AI JSON Call (shared)", "id": "dF14SPO6KuQk03Lt", "purpose": "Guarded Claude call, strict JSON parse, one repair retry" },
+      { "name": "WF-16M | Send WhatsApp Message (shared)", "id": "nhsiLnSyLrlK1MYT", "purpose": "Delivery engine: consent, suppression, template approval, frequency, rate limit, dedupe, dry-run, Meta Cloud API send" },
+      { "name": "WF-16F | Customer Support & Human Escalation (shared)", "id": "lLvGJ2Q1i7GJ5qhj", "purpose": "Ticket creation, AI pause, support webhook notification" }
+    ],
+    "not_built_yet": [
+      "WF-16C Conversation AI & Intent Router (code written, save failed)",
+      "WF-16A WhatsApp Webhook Receiver (signature check, dedupe, fan-out)",
+      "WF-16H Marketing Campaigns",
+      "WF-16I Follow-Up & Lifecycle",
+      "WF-16K Analytics & Reporting"
+    ]
+  },
+  "data_tables": {
+    "wf16_customers": { "id": "0PxPT8xdYcTxHRP6", "columns": ["customer_id", "whatsapp_user_id", "display_name", "phone_identifier", "customer_type", "lead_status", "company", "interests", "language", "consent_status", "marketing_opt_in:boolean", "opt_out_timestamp", "support_status", "assigned_agent", "crm_id", "first_interaction", "last_interaction", "created_at", "updated_at"] },
+    "wf16_conversations": { "id": "CumHEIDhPrujMxGk", "columns": ["conversation_id", "customer_id", "conversation_status", "intent", "summary", "current_stage", "pending_action", "human_active:boolean", "assigned_agent", "message_count:number", "unresolved_complaint:boolean", "last_response_at", "started_at", "updated_at"] },
+    "wf16_messages": { "id": "aXW1CTaB3PFKehOp", "columns": ["message_id", "conversation_id", "customer_id", "direction", "message_type", "message_content", "provider_status", "provider_message_id", "intent", "timestamp"] },
+    "wf16_leads": { "id": "q8DEHgLAhKMFkV9x", "columns": ["lead_id", "customer_id", "lead_score:number", "lead_category", "lead_status", "interest", "need", "budget", "timeline", "company", "source", "score_breakdown_json", "sales_notified:boolean", "updated_at"] },
+    "wf16_campaigns": { "id": "YEEeJFIxDof91nB3", "columns": ["campaign_id", "campaign_name", "campaign_type", "objective", "segment", "template_name", "message", "cta", "landing_page", "scheduled_at", "timezone", "max_per_customer_per_week:number", "status", "approval_status", "approved_by", "send_mode", "expires_at", "created_at"] },
+    "wf16_follow_ups": { "id": "Cyd17KG9eG9UuuIn", "columns": ["follow_up_id", "customer_id", "conversation_id", "reason", "message", "is_marketing:boolean", "scheduled_at", "attempts:number", "max_attempts:number", "status", "stop_reason", "created_at", "updated_at"] },
+    "wf16_support_tickets": { "id": "GSuCVNDL7fLvVcaZ", "columns": ["ticket_id", "customer_id", "conversation_id", "issue", "category", "severity", "status", "escalation_reason", "summary", "suggested_team", "assigned_agent", "notified:boolean", "created_at", "resolved_at"] },
+    "wf16_appointments": { "id": "1GIlnNa91M1gtYpd", "columns": ["appointment_id", "customer_id", "appointment_type", "proposed_slots_json", "start_time", "end_time", "status", "calendar_ref", "customer_confirmed:boolean", "created_at", "updated_at"] },
+    "wf16_consent_log": { "id": "o1kPKEdKEfIBWLWa", "columns": ["consent_id", "customer_id", "consent_type", "consent_source", "purpose", "evidence", "status", "timestamp"] },
+    "wf16_suppression": { "id": "KWqZNxMiuVXTlCdF", "columns": ["customer_id", "whatsapp_user_id", "reason", "source", "created_at"] },
+    "wf16_analytics": { "id": "9EjS7FXiWcZxPlQm", "columns": ["event_id", "customer_id", "campaign_id", "conversation_id", "event_type", "intent", "sentiment", "resolved_by", "event_data", "timestamp"] },
+    "wf16_error_log": { "id": "a3A7o4XImcvLRprh", "columns": ["error_id", "workflow_name", "execution_id", "failed_node", "error_type", "error_message", "execution_url", "retry_status", "timestamp"] },
+    "wf16_knowledge_base": { "id": "JjwIwC5ZJu4u6BKy", "columns": ["kb_id", "category", "title", "content", "keywords", "product_id", "verified_price:number", "currency", "product_url", "status", "updated_at"] },
+    "wf16_templates": { "id": "aONQ8GsJ1xlho6Dm", "columns": ["template_name", "category", "language", "body", "variables_json", "cta_buttons_json", "status", "requires_provider_approval:boolean", "updated_at"] },
+    "wf16_reports": { "id": "p3mpqR7zQVRuDsV3", "columns": ["report_id", "period", "period_start", "period_end", "metrics_json", "report_text", "generated_at"] }
+  },
+  "lead_scoring": {
+    "deterministic": true,
+    "points": { "product_interest": 20, "purchase_timeline": 15, "budget_shared": 15, "pricing_requested": 15, "demo_requested": 15, "consultation_requested": 10, "repeat_engagement": 10 },
+    "max": 100,
+    "categories": { "LOW": "0-29", "MEDIUM": "30-59", "HIGH": "60-79", "HOT": "80-100" }
+  },
+  "opt_out_keywords_exact_match": ["STOP", "UNSUBSCRIBE", "CANCEL", "OPT OUT", "OPTOUT", "STOP ALL", "BAJA", "PARAR", "DETENER", "ARRET", "STOPP", "SAIR"],
+  "credentials_checklist": [
+    { "item": "WhatsApp Cloud API bearer token", "used_by": "WF-16M", "status": "missing" },
+    { "item": "WhatsApp phone number ID", "used_by": "WF-16A/16M", "status": "missing" },
+    { "item": "Meta app secret (webhook signature)", "used_by": "WF-16A", "status": "missing" },
+    { "item": "Webhook verify token", "used_by": "WF-16A", "status": "missing" },
+    { "item": "Support webhook URL (Slack-compatible)", "used_by": "WF-16F", "status": "missing" },
+    { "item": "Sales webhook URL", "used_by": "WF-16C", "status": "missing" },
+    { "item": "CRM / calendar / helpdesk", "used_by": "optional", "status": "not connected" }
+  ],
+  "tests": { "executed": 0, "results": "No tests have been run yet." }
+}
